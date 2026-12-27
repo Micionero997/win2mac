@@ -267,6 +267,7 @@ struct DiskService {
     }
 
     /// Formats the USB drive as MS-DOS (FAT32) with MBR scheme, matching the tutorial.
+    /// Force-unmounts the disk first (and retries on -69888) so Spotlight/Finder handles don't block eraseDisk.
     /// Returns the mounted volume URL (e.g. /Volumes/WIN11).
     func formatUSBDrive(
         _ drive: USBDrive,
@@ -275,16 +276,60 @@ struct DiskService {
     ) async throws -> URL {
         try await verifyExternalDisk(drive)
 
-        let result = try await ProcessRunner.run(
-            executable: "/usr/sbin/diskutil",
-            arguments: ["eraseDisk", "MS-DOS", volumeLabel, "MBR", drive.devicePath],
-            onOutput: onOutput
-        )
-        guard result.exitCode == 0 else {
+        var lastResult: ProcessResult?
+        let maxAttempts = 3
+
+        for attempt in 1...maxAttempts {
+            // Force-unmount any mounted volumes on the whole disk before erasing
+            onOutput("$ diskutil unmountDisk force \(drive.devicePath)\n")
+            _ = try? await ProcessRunner.run(
+                executable: "/usr/sbin/diskutil",
+                arguments: ["unmountDisk", "force", drive.devicePath],
+                onOutput: onOutput
+            )
+
+            // Brief pause so macOS releases file handles cleanly
+            try await Task.sleep(nanoseconds: 500_000_000)
+
+            let result = try await ProcessRunner.run(
+                executable: "/usr/sbin/diskutil",
+                arguments: ["eraseDisk", "MS-DOS", volumeLabel, "MBR", drive.devicePath],
+                onOutput: onOutput
+            )
+            lastResult = result
+
+            if result.exitCode == 0 {
+                break
+            }
+
+            let combined = "\(result.stdout)\n\(result.stderr)"
+            let isUnmountBusy = combined.contains("-69888") || combined.localizedCaseInsensitiveContains("Couldn't unmount disk")
+            if isUnmountBusy && attempt < maxAttempts {
+                onOutput("Disk was busy (-69888); retrying force-unmount and format (attempt \(attempt + 1)/\(maxAttempts))…\n")
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+
+            let msg = result.stderr.isEmpty ? result.stdout : result.stderr
+            if isUnmountBusy {
+                throw DiskServiceError.commandFailed(
+                    command: "diskutil eraseDisk",
+                    exitCode: result.exitCode,
+                    message: "\(msg.trimmingCharacters(in: .whitespacesAndNewlines)) — Close any Finder windows or apps using the USB drive (or unplug and replug it) and try again."
+                )
+            }
             throw DiskServiceError.commandFailed(
                 command: "diskutil eraseDisk",
                 exitCode: result.exitCode,
-                message: result.stderr.isEmpty ? result.stdout : result.stderr
+                message: msg
+            )
+        }
+
+        if let lastResult, lastResult.exitCode != 0 {
+            throw DiskServiceError.commandFailed(
+                command: "diskutil eraseDisk",
+                exitCode: lastResult.exitCode,
+                message: lastResult.stderr.isEmpty ? lastResult.stdout : lastResult.stderr
             )
         }
 
