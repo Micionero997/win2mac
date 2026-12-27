@@ -24,7 +24,23 @@ final class USBCreatorEngine: ObservableObject {
     private let dependencyService = DependencyService()
     private var creationTask: Task<Void, Never>?
     private var activeChildProcess: Process?
+    private var activityToken: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
+
+    private func beginBackgroundActivity(reason: String) {
+        endBackgroundActivity()
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled],
+            reason: reason
+        )
+    }
+
+    private func endBackgroundActivity() {
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
+    }
 
     var selectedDrive: USBDrive? {
         guard let id = selectedDriveID else { return nil }
@@ -108,6 +124,8 @@ final class USBCreatorEngine: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
+            self.beginBackgroundActivity(reason: "Installing wimlib via Homebrew")
+            defer { self.endBackgroundActivity() }
             do {
                 try await self.dependencyService.installWimlib(brewPath: brewPath) { [weak self] chunk in
                     Task { @MainActor [weak self] in
@@ -175,9 +193,11 @@ final class USBCreatorEngine: ObservableObject {
 
     private func runPipeline(iso: ISOInfo, drive: USBDrive) async {
         var mountedISOURL: URL?
+        beginBackgroundActivity(reason: "Creating bootable Windows 11 USB drive")
 
         defer {
             Task { @MainActor [weak self] in
+                self?.endBackgroundActivity()
                 self?.activeChildProcess = nil
                 self?.isRunning = false
                 await self?.refreshDrives()
@@ -408,8 +428,8 @@ final class USBCreatorEngine: ObservableObject {
                 try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
             }
 
-            // Stream-copy each file in 1 MB chunks for accurate progress & fast cancellation
-            let chunkSize = 1024 * 1024
+            // Stream-copy each file in 4 MB chunks inside autoreleasepool for fast throughput & clean cancellation
+            let chunkSize = 4 * 1024 * 1024
             var copiedBytes: Int64 = 0
             var lastReport = Date.distantPast
 
@@ -434,13 +454,17 @@ final class USBCreatorEngine: ObservableObject {
 
                 while true {
                     try Task.checkCancellation()
-                    let data = try reader.read(upToCount: chunkSize) ?? Data()
-                    if data.isEmpty { break }
-                    try writer.write(contentsOf: data)
-                    copiedBytes += Int64(data.count)
+                    let bytesRead: Int = try autoreleasepool {
+                        let data = try reader.read(upToCount: chunkSize) ?? Data()
+                        if data.isEmpty { return 0 }
+                        try writer.write(contentsOf: data)
+                        return data.count
+                    }
+                    if bytesRead == 0 { break }
+                    copiedBytes += Int64(bytesRead)
 
                     let now = Date()
-                    if now.timeIntervalSince(lastReport) >= 0.12 {
+                    if now.timeIntervalSince(lastReport) >= 0.2 {
                         lastReport = now
                         onProgress(copiedBytes, totalBytes, file.relativePath)
                     }
@@ -468,7 +492,28 @@ final class USBCreatorEngine: ObservableObject {
 
         activeChildProcess = process
 
+        final class ProgressThrottle: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lastEmitTime = Date.distantPast
+            private var lastReportedPct: Int = -1
+
+            func shouldEmit(parsedPct: Double?) -> Bool {
+                let now = Date()
+                lock.lock()
+                defer { lock.unlock() }
+                let intPct = parsedPct.map { Int($0) } ?? lastReportedPct
+                let pctChanged = intPct != lastReportedPct
+                if pctChanged || now.timeIntervalSince(lastEmitTime) >= 0.25 {
+                    lastEmitTime = now
+                    lastReportedPct = intPct
+                    return true
+                }
+                return false
+            }
+        }
+
         let percentRegex = try? NSRegularExpression(pattern: #"\((\d+)%\)"#)
+        let throttle = ProgressThrottle()
 
         let handleChunk: @Sendable (Data) -> Void = { data in
             guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
@@ -481,8 +526,12 @@ final class USBCreatorEngine: ObservableObject {
                     parsedPct = Double(numStr)
                 }
             }
-            let cleaned = text.replacingOccurrences(of: "\r", with: "\n")
-            onProgress(parsedPct, cleaned)
+
+            guard throttle.shouldEmit(parsedPct: parsedPct) else { return }
+            // Keep only the latest carriage-return line so logs stay compact
+            let lines = text.components(separatedBy: CharacterSet(charactersIn: "\r\n")).filter { !$0.isEmpty }
+            let summaryLine = lines.last.map { $0 + "\n" } ?? ""
+            onProgress(parsedPct, summaryLine)
         }
 
         let exitCode: Int32 = try await withCheckedThrowingContinuation { continuation in

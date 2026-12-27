@@ -22,7 +22,9 @@ final class ISODownloaderModel: NSObject, ObservableObject {
     weak var webView: WKWebView?
     private var activeDownload: WKDownload?
     private var activeDestinationURL: URL?
+    private var activityToken: NSObjectProtocol?
     private var progressObservations: [NSKeyValueObservation] = []
+    private var lastUIUpdateTime = Date.distantPast
     private var lastSpeedSampleTime = Date()
     private var lastSpeedSampleBytes: Int64 = 0
 
@@ -72,6 +74,10 @@ final class ISODownloaderModel: NSObject, ObservableObject {
     }
 
     private func cleanupDownloadState() {
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
         progressObservations.removeAll()
         activeDownload = nil
         activeDestinationURL = nil
@@ -83,6 +89,13 @@ final class ISODownloaderModel: NSObject, ObservableObject {
     }
 
     private func attachDownload(_ download: WKDownload) {
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+        }
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled],
+            reason: "Downloading Windows 11 ISO"
+        )
         download.delegate = self
         activeDownload = download
         isDownloading = true
@@ -91,26 +104,26 @@ final class ISODownloaderModel: NSObject, ObservableObject {
         bytesReceived = 0
         bytesExpected = 0
         downloadSpeedBytesPerSec = 0
+        lastUIUpdateTime = Date.distantPast
         lastSpeedSampleTime = Date()
         lastSpeedSampleBytes = 0
 
         let progress = download.progress
         progressObservations.removeAll()
 
-        let obs1 = progress.observe(\.fractionCompleted, options: [.new]) { [weak self] prog, _ in
-            Task { @MainActor [weak self] in
-                self?.downloadFraction = prog.fractionCompleted
-            }
-        }
-        let obs2 = progress.observe(\.completedUnitCount, options: [.new]) { [weak self] prog, _ in
+        let obs = progress.observe(\.completedUnitCount, options: [.new]) { [weak self] prog, _ in
+            let completed = prog.completedUnitCount
+            let total = prog.totalUnitCount
+            let fraction = prog.fractionCompleted
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let completed = prog.completedUnitCount
-                let total = prog.totalUnitCount
+                let now = Date()
+                guard now.timeIntervalSince(self.lastUIUpdateTime) >= 0.25 || fraction >= 1.0 else { return }
+                self.lastUIUpdateTime = now
+                self.downloadFraction = fraction
                 self.bytesReceived = completed
                 self.bytesExpected = total
 
-                let now = Date()
                 let dt = now.timeIntervalSince(self.lastSpeedSampleTime)
                 if dt >= 0.5 {
                     let delta = completed - self.lastSpeedSampleBytes
@@ -120,7 +133,7 @@ final class ISODownloaderModel: NSObject, ObservableObject {
                 }
             }
         }
-        progressObservations = [obs1, obs2]
+        progressObservations = [obs]
     }
 }
 
